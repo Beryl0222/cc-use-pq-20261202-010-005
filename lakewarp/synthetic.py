@@ -86,3 +86,40 @@ def fit_document(scenario: LakeSeason) -> dict:
     return {"anchor": scenario.anchor.to_json(), "calibration": scenario.calibration.to_json(),
             "samples": [{"scan": example.scan.to_json(), "weight": example.weight, "shift": example.shift}
                         for example in scenario.samples]}
+
+
+def area_document(scenario: LakeSeason, *, width: float = 18.0) -> dict:
+    """为合成样段生成面积回传输入：前期代表面积、后期有效概率与示例外部梯度。
+
+    代表面积取前期样点的 Voronoi 沿带长度乘以断面有效宽度；后期概率定义在
+    复测 1 的距离坐标上并留一个缺测点。``upstream`` 是人工局部面积平方损失
+    在未微调点的示例梯度，调用方可替换为自己的自定义损失梯度。
+    """
+    anchor = scenario.anchor
+    right = scenario.samples[0].scan
+    metres = anchor.metres
+    along = np.empty(anchor.count, dtype=np.float64)
+    along[1:-1] = (metres[2:] - metres[:-2]) / 2.0
+    along[0] = metres[1] - metres[0]
+    along[-1] = metres[-1] - metres[-2]
+    representative_area = along * width
+    probability = (1 + np.tanh((118.0 - right.metres) / 20.0)) / 2
+    valid = np.ones(right.count, dtype=bool)
+    valid[right.count // 2] = False
+    # 三段局部人工面积目标：以标称概率 0.62 作为未微调点的当前面积，
+    # 构造加权平方损失 L=1/2 Σ w_s (0.62·Σ_{i∈s} a_i - T_s)^2 对样点
+    # 面积的外部梯度。正式使用时应由调用方用 AreaSegment/segment_area_loss
+    # 对 area_gradient 返回的实际 effective area 计算自己的损失梯度。
+    nominal = 0.62
+    boundaries = (0, anchor.count // 3, 2 * anchor.count // 3, anchor.count)
+    upstream = np.zeros(anchor.count, dtype=np.float64)
+    for segment, (begin, stop) in enumerate(zip(boundaries[:-1], boundaries[1:], strict=True)):
+        weight = 1.0 + 0.25 * segment
+        current = float(np.sum(representative_area[begin:stop]) * nominal)
+        target = current * (0.92 + 0.05 * segment)
+        upstream[begin:stop] += weight * (current - target)
+    return {"representative_area": representative_area.tolist(),
+            "probability": probability.tolist(),
+            "probability_valid": valid.tolist(),
+            "upstream": upstream.tolist(),
+            "minimum_fraction": 0.65}

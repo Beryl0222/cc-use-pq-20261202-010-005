@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from .alignment import align
+from .area import AreaDirection, AreaSegment, area_gradient, check_area_gradient, segment_area_loss
 from .artifacts import Job, encode, load, replay, save
 from .batch import Pair, align_batch
 from .diagnostics import Direction, check_adjoint, conservation
@@ -52,6 +53,44 @@ def main() -> None:
     assert np.isclose(float(np.sum(projected.values)), float(np.sum(adjoint * sample.score)))
     boundaries = transition(sample.anchor.metres, projected.values[:, 0], projected.mask[:, 0])
     assert boundaries
+    # 面积回传：前期代表面积 × 映射的后期结冰概率，配合局部人工面积段损失，
+    # 核对对两期原始特征与后期有效概率的梯度（含路径分母与跨行列耦合）。
+    anchor_metres = sample.anchor.metres
+    along = np.empty(sample.anchor.count)
+    along[1:-1] = (anchor_metres[2:] - anchor_metres[:-2]) / 2
+    along[0] = anchor_metres[1] - anchor_metres[0]
+    along[-1] = anchor_metres[-1] - anchor_metres[-2]
+    representative_area = along * 18.0
+    ice_q = (1 + np.tanh((118.0 - right.metres) / 20.0)) / 2
+    ice_valid = np.ones(right.count, dtype=bool)
+    ice_valid[right.count // 2] = False
+    area_first = area_gradient(sample.anchor, right, sample.calibration, contract,
+                                representative_area, ice_q, ice_valid,
+                                np.zeros(sample.anchor.count), minimum_fraction=0.6)
+    assert area_first.status == "aligned" and area_first.total_area > 0
+    third = sample.anchor.count // 3
+    segments = (
+        AreaSegment(0, third, target=float(area_first.area[:third].sum()) * 0.9),
+        AreaSegment(third, 2 * third, target=float(area_first.area[third:2 * third].sum()) * 1.1,
+                    weight=2.0),
+        AreaSegment(2 * third, sample.anchor.count,
+                    target=float(area_first.area[2 * third:].sum())),
+    )
+    area_loss, area_upstream = segment_area_loss(area_first.area, segments)
+    assert area_loss >= 0 and np.isfinite(area_upstream).all()
+    area_direction = AreaDirection(
+        np.where(sample.anchor.valid, 0.01, 0.0),
+        np.where(right.valid, 0.01, 0.0),
+        np.where(ice_valid, 0.01, 0.0))
+    area_check = check_area_gradient(sample.anchor, right, sample.calibration, contract,
+                                      representative_area, ice_q, ice_valid, area_upstream,
+                                      area_direction, step=1e-6, minimum_fraction=0.6)
+    assert area_check["relative_error"] < 1e-6, area_check
+    area_result = area_gradient(sample.anchor, right, sample.calibration, contract,
+                                 representative_area, ice_q, ice_valid, area_upstream,
+                                 minimum_fraction=0.6)
+    assert area_result.left_gradient is not None and area_result.right_gradient is not None
+    assert np.isfinite(area_result.probability_gradient).all()
     pairs = tuple(Pair(entry.scan.station, sample.anchor, entry.scan,
                        replace(contract, shift=entry.shift)) for entry in sample.samples)
     plan, answer = align_batch(pairs, sample.calibration, budget=90_000, workers=3)
@@ -75,6 +114,8 @@ def main() -> None:
         assert np.array_equal(final.profile.valid, sample.anchor.valid)
     print(encode({"aligned": len(answer), "posterior": "equal", "gradient": "checked",
                   "anchors": len(scores["rows"]), "boundaries": len(boundaries),
+                  "area_rows": int(area_result.computable.sum()),
+                  "area_gradient_error": area_check["relative_error"],
                   "training_rounds": 2, "artifact": "replayed"}).decode())
 
 

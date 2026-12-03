@@ -119,7 +119,9 @@ class ArtifactTest(unittest.TestCase):
             result = subprocess.run([*command,*map(str,args)],capture_output=True,text=True,check=True)
             return json.loads(result.stdout)
         outputs = execute("sample",self.path,"--count",20)
-        self.assertEqual(set(outputs["files"]),{"pair.json","batch.json","training.json","reference.json","signal.json"})
+        self.assertEqual(set(outputs["files"]),
+                         {"pair.json","batch.json","training.json","reference.json",
+                          "signal.json","area.json"})
         result = execute("align",self.path/"pair.json",self.file)
         self.assertEqual(result["status"],"aligned")
         inspect = execute("inspect",self.file,"--cell",0,0,"--replay")
@@ -130,6 +132,13 @@ class ArtifactTest(unittest.TestCase):
         projected = execute("project",self.file,self.path/"signal.json",self.path/"mapped.json","--boundary",0)
         self.assertGreater(projected["available"],10)
         self.assertEqual(file_json(self.path/"mapped.json")["alignment"],result["digest"])
+        area = execute("area",self.path/"pair.json",self.path/"area.json",self.path/"area-out.json")
+        self.assertIn(area["status"], ("aligned","support-edge"))
+        self.assertGreater(area["total_area"],0)
+        area_doc = file_json(self.path/"area-out.json")
+        self.assertEqual(len(area_doc["arrays"]["left_gradient"]),20)
+        self.assertEqual(len(area_doc["arrays"]["right_gradient"]),20)
+        self.assertEqual(len(area_doc["arrays"]["probability_gradient"]),20)
         malformed = self.path/"bad.json"
         malformed.write_bytes(b'{"left":0,"left":1,"right":2}')
         failure = subprocess.run([*command,"align",str(malformed),str(self.path/"unused.npz")],

@@ -21,7 +21,8 @@ from .fieldcheck import Reference, compare, evaluate
 from .events import Window, crossing_probability
 from .sensitivity import Adjustment, directional
 from .learning import Training, read_state, train, write_state
-from .synthetic import batch_document, fit_document, winter
+from .synthetic import area_document, batch_document, fit_document, winter
+from .area import area_gradient
 from .transport import Transport, transition
 
 
@@ -38,6 +39,7 @@ def _scenario(args: argparse.Namespace) -> int:
         "training.json": fit_document(scene),
         "reference.json": scene.labels.to_json(),
         "signal.json": {"values": scene.score.tolist(), "valid": scene.available.tolist()},
+        "area.json": area_document(scene),
     }
     for key, value in samples.items():
         write_json(args.directory / key, value)
@@ -177,6 +179,37 @@ def _project(args: argparse.Namespace) -> int:
     return 0
 
 
+def _area(args: argparse.Namespace) -> int:
+    job = Job.from_json(file_json(args.job))
+    raw = exact_keys(file_json(args.input),
+                     {"representative_area", "probability", "upstream"},
+                     {"probability_valid", "minimum_fraction", "edge_tolerance",
+                      "edge_policy"})
+    right_count = job.right.count
+    probability = np.asarray(raw["probability"], dtype=np.float64)
+    if "probability_valid" in raw:
+        valid = np.asarray(raw["probability_valid"])
+    else:
+        valid = np.ones(right_count, dtype=bool)
+    result = area_gradient(
+        job.left, job.right, job.calibration, job.settings,
+        raw["representative_area"], probability, valid, raw["upstream"],
+        minimum_fraction=raw.get("minimum_fraction", args.fraction),
+        edge_tolerance=raw.get("edge_tolerance", args.edge_tolerance),
+        edge_policy=raw.get("edge_policy", args.edge_policy))
+    write_json(args.output, result.document())
+    summary = result.summary()
+    _report({"output": str(args.output), **{k: summary[k] for k in
+              ("status", "reason", "total_area", "computable_rows", "left_rows",
+               "edge_rows", "ignored_upstream_rows", "workspace",
+               "evaluated_cells", "calls", "left_gradient_norm",
+               "right_gradient_norm", "probability_gradient_norm")
+              if k in summary}})
+    if result.status == "unreachable":
+        return 2
+    return 0
+
+
 def _cli() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="湖岸多时相软对齐算子")
     modes = parser.add_subparsers(dest="operation", required=True)
@@ -222,6 +255,15 @@ def _cli() -> argparse.ArgumentParser:
     project.add_argument("--fraction", type=float, default=0.65)
     project.add_argument("--boundary", type=int)
     project.set_defaults(run=_project)
+    area = modes.add_parser("area", help="按前期代表面积与外部面积梯度回传两期特征梯度")
+    area.add_argument("job", type=Path, help="对齐合同 JSON（同 align/audit 输入）")
+    area.add_argument("input", type=Path, help="面积输入 JSON：representative_area/probability/upstream 等")
+    area.add_argument("output", type=Path, help="输出证据与梯度 JSON")
+    area.add_argument("--fraction", type=float, default=0.65, help="投影支持比例门槛")
+    area.add_argument("--edge-tolerance", type=float, default=1e-10, help="门槛边缘相对容差")
+    area.add_argument("--edge-policy", choices=("active", "raise"), default="active",
+                      help="边缘行返回单侧梯度并标记，或直接抛出 SupportEdge")
+    area.set_defaults(run=_area)
     events = modes.add_parser("crossing", help="核对穿过指定观测区间的路径概率")
     events.add_argument("input", type=Path)
     events.add_argument("windows", type=Path)
